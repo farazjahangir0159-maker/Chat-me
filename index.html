@@ -865,8 +865,8 @@ input, textarea { outline: none; border: none; background: none; color: var(--te
     <div class="setup-logo"><span class="material-icons">chat</span></div>
     <h1>Chat me</h1>
     <p>Create your unique Chat me ID to start messaging</p>
-    <input type="text" id="setupIdInput" class="setup-input" placeholder="Choose your ID (e.g. faraz123)" maxlength="30" autocomplete="off">
-    <input type="text" id="setupNameInput" class="setup-input" placeholder="Display Name (e.g. Faraz Ahmed)" maxlength="50" autocomplete="off">
+    <input type="text" id="setupIdInput" class="setup-input" placeholder="Choose your ID (e.g. faraz123)" maxlength="30" autocomplete="off" onkeydown="if(event.key==='Enter')document.getElementById('setupNameInput').focus()">
+    <input type="text" id="setupNameInput" class="setup-input" placeholder="Display Name (e.g. Faraz Ahmed)" maxlength="50" autocomplete="off" onkeydown="if(event.key==='Enter')handleSetup()">
     <button id="setupBtn" class="setup-btn" onclick="handleSetup()">Start Messaging</button>
     <div id="setupError" class="setup-error"></div>
   </div>
@@ -1432,7 +1432,7 @@ if (!isFirebaseActive || !db) {
       });
       const tfJson = await tfRes.json();
       if (tfJson && tfJson.data && tfJson.data.url) {
-        const directUrl = tfJson.data.url.replace('tmpfiles.org/', 'tmpfiles.org/dl/');
+        const directUrl = tfJson.data.url.replace(/^http:\/\//i, 'https://').replace('tmpfiles.org/', 'tmpfiles.org/dl/');
         return directUrl;
       }
     } catch (tfe) {
@@ -1770,6 +1770,10 @@ if (!isFirebaseActive || !db) {
         const msg = data.msg;
         if (convId && msg) {
           setNode(['messages', convId, msg.id || ('m_' + Date.now())], msg);
+          if (currentUserId && partnerId) {
+            const existingParts = getNode(['conversations', convId, 'participants']) || {};
+            setNode(['conversations', convId, 'participants'], { ...existingParts, [currentUserId]: true, [partnerId]: true });
+          }
           setNode(['conversations', convId, 'lastMessage'], msg.text || (msg.video ? '🎥 Video' : (msg.image ? '📷 Photo' : 'Voice message')));
           setNode(['conversations', convId, 'lastMessageTime'], msg.timestamp || Date.now());
           saveStore();
@@ -1830,8 +1834,15 @@ if (!isFirebaseActive || !db) {
 
   let activePeerMediaCall = null;
   function handleIncomingPeerMediaCall(mediaCall) {
+    if (currentCallId) {
+      try { mediaCall.close(); } catch (e) {}
+      return;
+    }
     activePeerMediaCall = mediaCall;
     const callerUid = mediaCall.peer.replace('chatme_', '');
+    if (incomingCallData && incomingCallData.from === callerUid) {
+      return;
+    }
     incomingCallData = {
       id: 'call_' + Date.now(),
       callId: 'call_' + Date.now(),
@@ -2156,8 +2167,11 @@ async function handleSetup() {
     }
     localStorage.setItem(USER_ID_KEY, currentUserId);
     showMainApp();
+    btn.disabled = false;
+    btn.textContent = 'Start Messaging';
   } catch (e) {
-    errEl.textContent = 'Connection error. Check Firebase config.';
+    console.error('Setup error:', e);
+    errEl.textContent = 'Connection error. Please try again.';
     btn.disabled = false;
     btn.textContent = 'Start Messaging';
   }
@@ -2168,12 +2182,13 @@ function setupPresence() {
   const presRef = db.ref('presence/' + currentUserId);
   const userRef = db.ref('users/' + currentUserId);
   const connRef = db.ref('.info/connected');
+  const getTs = () => (isFirebaseActive && window.firebase && firebase.database && firebase.database.ServerValue) ? firebase.database.ServerValue.TIMESTAMP : Date.now();
   connRef.on('value', snap => {
     if (snap.val() === true) {
-      presRef.set({ online: true, lastSeen: firebase.database.ServerValue.TIMESTAMP });
-      presRef.onDisconnect().set({ online: false, lastSeen: firebase.database.ServerValue.TIMESTAMP });
-      userRef.update({ online: true, lastSeen: firebase.database.ServerValue.TIMESTAMP });
-      userRef.onDisconnect().update({ online: false, lastSeen: firebase.database.ServerValue.TIMESTAMP });
+      presRef.set({ online: true, lastSeen: getTs() });
+      presRef.onDisconnect().set({ online: false, lastSeen: getTs() });
+      userRef.update({ online: true, lastSeen: getTs() });
+      userRef.onDisconnect().update({ online: false, lastSeen: getTs() });
     }
   });
 }
@@ -2608,7 +2623,7 @@ function renderMessages(msgs) {
     // 2. Video
     if (msg.video) {
       content += `<div class="msg-video-card" style="max-width:280px">
-        <video src="${msg.video}" controls playsinline preload="metadata" style="width:100%;max-height:280px;display:block;border-radius:10px;background:#000" onclick="if(this.paused){this.play();}"></video>
+        <video src="${msg.video}" controls playsinline preload="metadata" style="width:100%;max-height:280px;display:block;border-radius:10px;background:#000"></video>
         <div style="display:flex;align-items:center;justify-content:space-between;padding:4px 6px;background:rgba(0,0,0,0.2);border-radius:0 0 10px 10px">
           <span style="font-size:11px;color:var(--text-secondary)">🎥 Video</span>
           <a href="${msg.video}" target="_blank" download style="display:inline-flex;align-items:center;gap:3px;font-size:11px;color:var(--primary);text-decoration:none;font-weight:600">
@@ -2668,6 +2683,7 @@ async function sendMessage() {
   const text = input.value.trim();
   if (!text && !pendingMedia) return;
   const convId = currentConversationId;
+  const otherUid = currentChatUserId;
   const msgData = {
     senderId: currentUserId,
     text: text,
@@ -2683,7 +2699,6 @@ async function sendMessage() {
   const msgRef = db.ref('messages/' + convId).push();
   await msgRef.set(msgData);
 
-  const otherUid = currentChatUserId;
   if (typeof sendPeerData === 'function' && otherUid) {
     sendPeerData(otherUid, {
       type: 'CHAT_MSG',
@@ -2698,7 +2713,6 @@ async function sendMessage() {
     else if (msgData.image) preview = '📷 Photo';
   }
 
-  const otherUid = currentChatUserId;
   await db.ref('conversations/' + convId).update({
     participants: { [currentUserId]: true, [otherUid]: true },
     lastMessage: preview,
@@ -3154,7 +3168,6 @@ async function sendStickerMessage(stickerEmoji) {
   const msgRef = db.ref('messages/' + convId).push();
   await msgRef.set(msgData);
 
-  const otherUid = currentChatUserId;
   if (typeof sendPeerData === 'function' && otherUid) {
     sendPeerData(otherUid, {
       type: 'CHAT_MSG',
@@ -4177,7 +4190,9 @@ async function setupWebRTC(isOffer) {
         video: false
       };
 
-      localStream = await navigator.mediaDevices.getUserMedia(constraints);
+      if (!localStream) {
+        localStream = await navigator.mediaDevices.getUserMedia(constraints);
+      }
 
       peerConnection = new RTCPeerConnection(ICE_SERVERS);
 
