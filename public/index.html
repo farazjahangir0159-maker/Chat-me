@@ -4,8 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Chat me</title>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-<link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet" media="print" onload="this.media='all'">
 <style>
 :root {
   --primary: #6C63FF;
@@ -1209,16 +1211,20 @@ input, textarea { outline: none; border: none; background: none; color: var(--te
   <img id="imageViewerImg" src="">
 </div>
 
-<!-- Firebase SDK (compat) -->
-<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
-
-<!-- Supabase SDK & PeerJS P2P -->
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
-
+<!-- External SDKs loaded non-blocking so UI starts instantaneously -->
 <script>
-// ===== FIREBASE CONFIG =====
+// ===== FIREBASE & EXTERNAL SDK LAZY LOADER =====
+function loadExternalScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.async = true;
+    s.onload = resolve;
+    s.onerror = reject;
+    document.head.appendChild(s);
+  });
+}
+
 let savedFbConfig = null;
 try {
   const customConfig = localStorage.getItem('connectly_firebase_config');
@@ -1238,29 +1244,34 @@ const defaultFirebaseConfig = {
 const firebaseConfig = savedFbConfig || defaultFirebaseConfig;
 let db = null;
 let isFirebaseActive = false;
+let peerInstance = null;
+let activePeerMediaCall = null;
 
-try {
-  if (firebaseConfig.apiKey && firebaseConfig.apiKey !== "YOUR_API_KEY") {
-    firebase.initializeApp(firebaseConfig);
-    db = firebase.database();
-    isFirebaseActive = true;
-  }
-} catch (e) {
-  console.warn("Firebase init skipped, running in local fallback mode:", e);
-}
-
-// ===== SUPABASE CLIENT INITIALIZATION =====
+// ===== SUPABASE CLIENT INITIALIZATION (Non-blocking) =====
 let supabaseClient = null;
 const savedSbUrl = localStorage.getItem('chatme_supabase_url') || '';
 const savedSbKey = localStorage.getItem('chatme_supabase_key') || '';
-try {
-  if (savedSbUrl && savedSbKey && typeof supabase !== 'undefined' && supabase.createClient) {
-    supabaseClient = supabase.createClient(savedSbUrl, savedSbKey);
-    console.log('Supabase client initialized ✨');
-  }
-} catch (e) {
-  console.warn('Supabase init failed:', e);
+if (savedSbUrl && savedSbKey) {
+  loadExternalScript('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2').then(() => {
+    try {
+      if (typeof supabase !== 'undefined' && supabase.createClient) {
+        supabaseClient = supabase.createClient(savedSbUrl, savedSbKey);
+        console.log('Supabase client initialized ✨');
+        if (typeof initSupabaseRealtime === 'function') initSupabaseRealtime();
+        if (typeof updateSettingsUI === 'function') updateSettingsUI();
+      }
+    } catch (e) {
+      console.warn('Supabase init failed:', e);
+    }
+  }).catch(() => {});
 }
+
+// Load PeerJS in background without blocking page startup or Start Messaging
+loadExternalScript('https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js').then(() => {
+  if (typeof currentUserId !== 'undefined' && currentUserId && typeof initPeerEngine === 'function') {
+    initPeerEngine();
+  }
+}).catch(() => {});
 
 // ===== RESILIENT CLOUD REALTIME MESH + MOCK DB (v5 Clean) =====
 if (!isFirebaseActive || !db) {
@@ -1559,8 +1570,7 @@ if (!isFirebaseActive || !db) {
   let cloudWs = null;
   let supabaseRealtimeChannel = null;
 
-  function initCloudMesh() {
-    // 1. Supabase Realtime Channel (Zero rate-limit, high speed)
+  function initSupabaseRealtime() {
     if (supabaseClient && !supabaseRealtimeChannel) {
       try {
         supabaseRealtimeChannel = supabaseClient.channel('chatme_live_mesh');
@@ -1589,6 +1599,12 @@ if (!isFirebaseActive || !db) {
         console.warn('Supabase realtime init error:', e);
       }
     }
+  }
+  window.initSupabaseRealtime = initSupabaseRealtime;
+
+  function initCloudMesh() {
+    // 1. Supabase Realtime Channel (Zero rate-limit, high speed)
+    initSupabaseRealtime();
 
     // 2. ntfy WebSocket (Fresh live stream without ?since=24h history replay)
     try {
@@ -1721,10 +1737,9 @@ if (!isFirebaseActive || !db) {
     }
   }
 
-  initCloudMesh();
+  setTimeout(initCloudMesh, 30);
 
   // ===== PEERJS DIRECT P2P REALTIME ENGINE =====
-  let peerInstance = null;
   const peerConnections = new Map();
 
   function initPeerEngine() {
@@ -1832,7 +1847,6 @@ if (!isFirebaseActive || !db) {
     }
   }
 
-  let activePeerMediaCall = null;
   function handleIncomingPeerMediaCall(mediaCall) {
     if (currentCallId) {
       try { mediaCall.close(); } catch (e) {}
@@ -2133,12 +2147,14 @@ function showMainApp() {
   const app = document.getElementById('mainApp');
   app.style.display = 'flex';
   updateSettingsUI();
-  setupPresence();
-  loadConversations();
-  loadStatuses();
-  loadCallLog();
-  listenForIncomingCalls();
-  if (typeof initPeerEngine === 'function') initPeerEngine();
+  setTimeout(() => {
+    try { setupPresence(); } catch (e) {}
+    try { loadConversations(); } catch (e) {}
+    try { loadStatuses(); } catch (e) {}
+    try { loadCallLog(); } catch (e) {}
+    try { listenForIncomingCalls(); } catch (e) {}
+    try { if (typeof initPeerEngine === 'function') initPeerEngine(); } catch (e) {}
+  }, 0);
 }
 
 // ===== SETUP =====
@@ -2153,17 +2169,25 @@ async function handleSetup() {
   if (!displayName) { errEl.textContent = 'Please enter a display name'; return; }
   errEl.textContent = '';
   btn.disabled = true;
-  btn.innerHTML = '<div class="spinner" style="margin:0 auto"></div>';
+  btn.textContent = 'Opening...';
   try {
-    const snap = await db.ref('users/' + userId).once('value');
-    if (snap.exists()) {
+    let existingData = null;
+    try {
+      const snap = await Promise.race([
+        db.ref('users/' + userId).once('value'),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 2000))
+      ]);
+      if (snap && snap.exists()) existingData = snap.val();
+    } catch (lookupErr) {}
+
+    if (existingData) {
       currentUserId = userId;
-      currentUserData = snap.val();
+      currentUserData = existingData;
     } else {
       const userData = { id: userId, name: displayName, bio: '', avatar: '', createdAt: Date.now(), online: true, lastSeen: Date.now(), followers: {}, following: {} };
-      await db.ref('users/' + userId).set(userData);
       currentUserId = userId;
       currentUserData = userData;
+      db.ref('users/' + userId).set(userData).catch(() => {});
     }
     localStorage.setItem(USER_ID_KEY, currentUserId);
     showMainApp();
