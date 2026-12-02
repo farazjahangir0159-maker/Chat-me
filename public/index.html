@@ -1403,12 +1403,11 @@ if (!isFirebaseActive || !db) {
     }
   }
 
-  // Direct media upload with Supabase Storage (if configured) + tmpfiles.org (free direct video streaming) + backup
+  // Direct media upload: Supabase Storage (if configured) -> ntfy.sh raw attachment -> base64 fallback
   async function uploadMediaFile(fileOrBlob, defaultName = 'media.mp4') {
     const rawName = (fileOrBlob && fileOrBlob.name) ? fileOrBlob.name : defaultName;
     const cleanName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_');
     const fname = Date.now() + '_' + cleanName;
-    const isVideo = (fileOrBlob && fileOrBlob.type && fileOrBlob.type.startsWith('video')) || cleanName.match(/\.(mp4|webm|mov|mkv|avi)$/i);
 
     // 1. Supabase Storage (if configured by user in Settings)
     if (supabaseClient) {
@@ -1421,7 +1420,6 @@ if (!isFirebaseActive || !db) {
           const { data: pubData } = supabaseClient.storage.from('chat-media').getPublicUrl(fname);
           if (pubData && pubData.publicUrl) return pubData.publicUrl;
         } else {
-          // If 'chat-media' bucket not found, try 'videos' bucket
           const { data: vData, error: vErr } = await supabaseClient.storage.from('videos').upload(fname, fileOrBlob, { upsert: true });
           if (!vErr && vData) {
             const { data: vPub } = supabaseClient.storage.from('videos').getPublicUrl(fname);
@@ -1433,35 +1431,22 @@ if (!isFirebaseActive || !db) {
       }
     }
 
-    // 2. Free Direct Video Streaming Server: tmpfiles.org (Instant direct streaming link, no API key needed)
-    try {
-      const formData = new FormData();
-      formData.append('file', fileOrBlob, fname);
-      const tfRes = await fetch('https://tmpfiles.org/api/v1/upload', {
-        method: 'POST',
-        body: formData
-      });
-      const tfJson = await tfRes.json();
-      if (tfJson && tfJson.data && tfJson.data.url) {
-        const directUrl = tfJson.data.url.replace(/^http:\/\//i, 'https://').replace('tmpfiles.org/', 'tmpfiles.org/dl/');
-        return directUrl;
-      }
-    } catch (tfe) {
-      console.warn('tmpfiles.org upload error, trying backup:', tfe);
-    }
-
-    // 3. Backup: ntfy media channel
+    // 2. ntfy.sh raw media attachment (CORS-enabled raw file stream, free & instant)
     try {
       const res = await fetch('https://ntfy.sh/' + CLOUD_SYNC_TOPIC + '_media', {
         method: 'PUT',
         headers: { 'Filename': fname },
         body: fileOrBlob
       });
-      const json = await res.json();
-      if (json && json.attachment && json.attachment.url) {
-        return json.attachment.url;
+      if (res.ok) {
+        const json = await res.json();
+        if (json && json.attachment && json.attachment.url) {
+          return json.attachment.url;
+        }
       }
-    } catch (e) {}
+    } catch (e) {
+      console.warn('ntfy media upload error:', e);
+    }
 
     return null;
   }
@@ -1529,6 +1514,62 @@ if (!isFirebaseActive || !db) {
   }
   window.flushCloudSync = flushCloudSync;
 
+  function cleanUid(uid) {
+    return String(uid || '').toLowerCase().replace(/[^a-z0-9_]/g, '');
+  }
+
+  const seenDirectMsgIds = new Set();
+
+  function postToNtfyTopic(topic, payloadObj, title = 'ChatMe') {
+    try {
+      const jsonStr = JSON.stringify(payloadObj);
+      let p;
+      if (jsonStr.length > 3500) {
+        const blob = new Blob([jsonStr], { type: 'application/json' });
+        p = fetch('https://ntfy.sh/' + topic, {
+          method: 'PUT',
+          headers: { 'Filename': 'msg_' + Date.now() + '.json', 'Title': title },
+          body: blob
+        }).catch(() => {}).finally(() => pendingSyncs.delete(p));
+      } else {
+        p = fetch('https://ntfy.sh/' + topic, {
+          method: 'POST',
+          headers: { 'Title': title },
+          body: jsonStr
+        }).catch(() => {}).finally(() => pendingSyncs.delete(p));
+      }
+      pendingSyncs.add(p);
+      return p;
+    } catch (e) {}
+    return Promise.resolve();
+  }
+
+  function sendDirectToUser(targetUid, payload) {
+    try {
+      const target = cleanUid(targetUid);
+      if (!target) return Promise.resolve();
+      const fullPayload = { inst: CLIENT_INSTANCE_ID, time: Date.now(), ...payload };
+
+      if (typeof sendPeerData === 'function') {
+        sendPeerData(target, fullPayload);
+      }
+
+      if (supabaseRealtimeChannel) {
+        try {
+          supabaseRealtimeChannel.send({
+            type: 'broadcast',
+            event: fullPayload.type === 'CALL_SIGNAL' ? 'call_signal' : 'mesh_sync',
+            payload: fullPayload
+          });
+        } catch (sbe) {}
+      }
+
+      return postToNtfyTopic('chatme_v5_inbox_' + target, fullPayload, fullPayload.type || 'ChatMeDirect');
+    } catch (e) {}
+    return Promise.resolve();
+  }
+  window.sendDirectToUser = sendDirectToUser;
+
   function sendCallSignal(action, to, extraData = {}) {
     try {
       const payload = {
@@ -1538,34 +1579,172 @@ if (!isFirebaseActive || !db) {
         callId: currentCallId,
         from: currentUserId,
         fromName: currentUserData ? currentUserData.name : currentUserId,
+        fromAvatar: currentUserData ? (currentUserData.avatar || '') : '',
         to: to,
         ...extraData,
         time: Date.now()
       };
 
-      // Send directly over P2P DataConnection if open
-      if (typeof sendPeerData === 'function') {
-        sendPeerData(to, { type: 'CALL_SIGNAL', payload });
-      }
-
-      // Send over Supabase Realtime Channel if active
-      if (supabaseRealtimeChannel) {
-        try {
-          supabaseRealtimeChannel.send({
-            type: 'broadcast',
-            event: 'call_signal',
-            payload: payload
-          });
-        } catch (sbe) {}
-      }
-
-      fetch('https://ntfy.sh/' + CLOUD_SYNC_TOPIC, {
-        method: 'POST',
-        headers: { 'Title': 'ConnectlyCall' },
-        body: JSON.stringify(payload)
-      }).catch(() => {});
+      sendDirectToUser(to, payload);
     } catch (e) {}
   }
+
+  function handleDirectPayload(data) {
+    if (!data || data.inst === CLIENT_INSTANCE_ID) return;
+
+    if (data.type === 'CALL_SIGNAL') {
+      const sig = data.payload || data;
+      if (sig.to === currentUserId && sig.from !== currentUserId) {
+        const sigAge = Date.now() - (sig.time || 0);
+        if (sig.time && sigAge >= -60000 && sigAge < 25000) {
+          handleIncomingCallSignal(sig);
+        }
+      }
+      return;
+    }
+
+    if (data.type === 'DIRECT_MSG' || data.type === 'CHAT_MSG') {
+      const convId = data.convId;
+      const msg = data.msg;
+      const msgId = data.msgId || (msg && msg.id) || ('m_' + (msg && msg.timestamp ? msg.timestamp : Date.now()));
+      if (!convId || !msg) return;
+
+      const dedupKey = convId + ':' + msgId;
+      const alreadyExists = !!getNode(['messages', convId, msgId]);
+      if (seenDirectMsgIds.has(dedupKey) || alreadyExists) return;
+      seenDirectMsgIds.add(dedupKey);
+
+      const senderUid = (data.sender && data.sender.id) || msg.senderId;
+      if (data.sender && senderUid) {
+        const existingUser = getNode(['users', senderUid]) || {};
+        setNode(['users', senderUid], { ...existingUser, ...data.sender, online: true, lastSeen: Date.now() });
+        delete usersCache[senderUid];
+      }
+
+      setNode(['messages', convId, msgId], { ...msg, id: msgId });
+      const existingConv = getNode(['conversations', convId]) || {};
+      const existingParts = existingConv.participants || {};
+      const preview = msg.text || (msg.audio ? '🎤 Voice message' : (msg.video ? '🎥 Video' : (msg.image ? '📷 Photo' : (msg.sticker ? '🎨 Sticker ' + msg.sticker : 'New message'))));
+      const unreadMap = { ...(existingConv.unread || {}) };
+      if (currentUserId && currentConversationId !== convId && senderUid !== currentUserId) {
+        unreadMap[currentUserId] = (unreadMap[currentUserId] || 0) + 1;
+      }
+      setNode(['conversations', convId], {
+        ...existingConv,
+        participants: { ...existingParts, ...(currentUserId ? { [currentUserId]: true } : {}), ...(senderUid ? { [senderUid]: true } : {}) },
+        lastMessage: preview,
+        lastMessageTime: msg.timestamp || Date.now(),
+        unread: unreadMap
+      });
+
+      saveStore();
+      notifyLocal('messages/' + convId);
+      notifyLocal('conversations/' + convId);
+      if (currentConversationId === convId) {
+        renderMessages(getNode(['messages', convId]) || {});
+      } else if (senderUid && senderUid !== currentUserId && typeof showToast === 'function') {
+        const senderName = (data.sender && data.sender.name) || senderUid;
+        showToast('New message from ' + senderName);
+      }
+      return;
+    }
+
+    if (data.type === 'WHOIS') {
+      if (data.from && data.from !== currentUserId && currentUserId && currentUserData) {
+        sendDirectToUser(data.from, {
+          type: 'USER_PROFILE',
+          user: {
+            id: currentUserId,
+            name: currentUserData.name,
+            avatar: currentUserData.avatar || '',
+            online: true,
+            lastSeen: Date.now()
+          }
+        });
+      }
+      return;
+    }
+
+    if (data.type === 'USER_PROFILE' && data.user && data.user.id) {
+      const u = data.user;
+      const existing = getNode(['users', u.id]) || {};
+      setNode(['users', u.id], { ...existing, ...u });
+      delete usersCache[u.id];
+      saveStore();
+      if (typeof refreshActiveSearch === 'function') refreshActiveSearch();
+      return;
+    }
+
+    if (data.type === 'MESH_SYNC' && data.payload) {
+      handleMeshPayload(data.payload);
+      return;
+    }
+
+    handleMeshPayload(data);
+  }
+  window.handleDirectPayload = handleDirectPayload;
+
+  let inboxWs = null;
+  let inboxWsUid = null;
+  let inboxReconnectTimer = null;
+
+  function initDirectInbox() {
+    if (!currentUserId) return;
+    const myClean = cleanUid(currentUserId);
+    if (!myClean) return;
+    if (inboxWs && inboxWsUid === myClean && (inboxWs.readyState === WebSocket.OPEN || inboxWs.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    try {
+      if (inboxWs) {
+        try { inboxWs.onclose = null; inboxWs.close(); } catch (e) {}
+      }
+      inboxWsUid = myClean;
+      inboxWs = new WebSocket('wss://ntfy.sh/chatme_v5_inbox_' + myClean + '/ws?since=10m');
+      inboxWs.onopen = () => {
+        console.log('Direct Inbox connected for @' + myClean);
+      };
+      inboxWs.onmessage = async (event) => {
+        try {
+          const item = JSON.parse(event.data);
+          if (item.event !== 'message') return;
+          let rawText = item.message;
+          if (item.attachment && item.attachment.url) {
+            try {
+              const resp = await fetch(item.attachment.url);
+              rawText = await resp.text();
+            } catch (fe) { return; }
+          }
+          if (!rawText) return;
+          const data = JSON.parse(rawText);
+          handleDirectPayload(data);
+        } catch (err) {}
+      };
+      inboxWs.onclose = () => {
+        clearTimeout(inboxReconnectTimer);
+        inboxReconnectTimer = setTimeout(initDirectInbox, 3000);
+      };
+      inboxWs.onerror = () => {
+        try { inboxWs.close(); } catch (e) {}
+      };
+    } catch (e) {
+      clearTimeout(inboxReconnectTimer);
+      inboxReconnectTimer = setTimeout(initDirectInbox, 4000);
+    }
+  }
+  window.initDirectInbox = initDirectInbox;
+
+  function announceCurrentUser() {
+    if (!currentUserId || !currentUserData) return;
+    syncToCloud('update', 'users/' + currentUserId, {
+      id: currentUserId,
+      name: currentUserData.name,
+      avatar: currentUserData.avatar || '',
+      online: true,
+      lastSeen: Date.now()
+    });
+  }
+  window.announceCurrentUser = announceCurrentUser;
 
   let cloudWs = null;
   let supabaseRealtimeChannel = null;
@@ -1668,10 +1847,11 @@ if (!isFirebaseActive || !db) {
     if (!data || data.inst === CLIENT_INSTANCE_ID) return;
 
     if (data.type === 'CALL_SIGNAL') {
-      if (data.to === currentUserId && data.from !== currentUserId) {
-        const sigAge = Date.now() - (data.time || 0);
-        if (data.time && data.time >= (window.APP_BOOT_TIME || 0) - 5000 && sigAge >= 0 && sigAge < 25000) {
-          handleIncomingCallSignal(data);
+      const sig = data.payload || data;
+      if (sig.to === currentUserId && sig.from !== currentUserId) {
+        const sigAge = Date.now() - (sig.time || 0);
+        if (sig.time && sigAge >= -60000 && sigAge < 25000) {
+          handleIncomingCallSignal(sig);
         }
       }
       return;
@@ -1780,29 +1960,7 @@ if (!isFirebaseActive || !db) {
 
     conn.on('data', data => {
       if (!data) return;
-      if (data.type === 'CHAT_MSG') {
-        const convId = data.convId;
-        const msg = data.msg;
-        if (convId && msg) {
-          setNode(['messages', convId, msg.id || ('m_' + Date.now())], msg);
-          if (currentUserId && partnerId) {
-            const existingParts = getNode(['conversations', convId, 'participants']) || {};
-            setNode(['conversations', convId, 'participants'], { ...existingParts, [currentUserId]: true, [partnerId]: true });
-          }
-          setNode(['conversations', convId, 'lastMessage'], msg.text || (msg.video ? '🎥 Video' : (msg.image ? '📷 Photo' : 'Voice message')));
-          setNode(['conversations', convId, 'lastMessageTime'], msg.timestamp || Date.now());
-          saveStore();
-          notifyLocal('messages/' + convId);
-          notifyLocal('conversations/' + convId);
-          if (currentConversationId === convId) {
-            renderMessages(getNode(['messages', convId]) || {});
-          }
-        }
-      } else if (data.type === 'CALL_SIGNAL') {
-        handleIncomingCallSignal(data.payload);
-      } else if (data.type === 'MESH_SYNC') {
-        handleMeshPayload(data.payload);
-      }
+      handleDirectPayload(data);
     });
 
     conn.on('close', () => {
@@ -2061,6 +2219,7 @@ if (!isFirebaseActive || !db) {
 
 // ===== GLOBAL STATE =====
 const APP_BOOT_TIME = Date.now();
+window.APP_BOOT_TIME = APP_BOOT_TIME;
 let currentUserId = null;
 let currentUserData = null;
 let currentChatUserId = null;
@@ -2102,7 +2261,7 @@ const ICE_SERVERS = {
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun2.l.google.com:19302' },
-    { urls: 'stun:stun3.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
     { urls: 'stun:global.stun.twilio.com:3478' },
     { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
     { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
@@ -2153,9 +2312,21 @@ function showMainApp() {
     try { loadStatuses(); } catch (e) {}
     try { loadCallLog(); } catch (e) {}
     try { listenForIncomingCalls(); } catch (e) {}
+    try { if (typeof initDirectInbox === 'function') initDirectInbox(); } catch (e) {}
+    try { if (typeof announceCurrentUser === 'function') announceCurrentUser(); } catch (e) {}
     try { if (typeof initPeerEngine === 'function') initPeerEngine(); } catch (e) {}
   }, 0);
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && currentUserId) {
+    if (typeof initDirectInbox === 'function') initDirectInbox();
+    if (typeof initPeerEngine === 'function' && (!peerInstance || peerInstance.disconnected)) initPeerEngine();
+  }
+});
+window.addEventListener('online', () => {
+  if (currentUserId && typeof initDirectInbox === 'function') initDirectInbox();
+});
 
 // ===== SETUP =====
 async function handleSetup() {
@@ -2459,9 +2630,12 @@ function filterChats(query) {
     if (typeof syncToCloud === 'function') {
       syncToCloud('query', 'users', { search: q });
     }
-    await new Promise(r => setTimeout(r, 600));
+    if (typeof sendDirectToUser === 'function' && q.length >= 3) {
+      sendDirectToUser(q, { type: 'WHOIS', from: currentUserId });
+    }
+    await new Promise(r => setTimeout(r, 400));
     await renderUserSearchResults(q, 'frontUserSearchResults', false);
-  }, 250);
+  }, 200);
 }
 
 // ===== USER DATA =====
@@ -2526,6 +2700,7 @@ async function openChat(userId) {
   closeEmojiStickerTray();
   document.getElementById('msgInput').value = '';
   updateSendVoiceBtnVisibility();
+  lastRenderedConvSig = '';
   loadMessages(convId);
 }
 
@@ -2571,6 +2746,7 @@ function closeChatView() {
     db.ref('presence/' + currentChatUserId).off('value');
     currentChatUserId = null;
     currentConversationId = null;
+    lastRenderedConvSig = '';
   }, 280);
 }
 
@@ -2586,9 +2762,16 @@ function loadMessages(convId) {
   messageListeners[convId] = listener;
 }
 
+let lastRenderedConvSig = '';
+
 function renderMessages(msgs) {
   const container = document.getElementById('messagesContainer');
   const entries = Object.entries(msgs).sort((a, b) => a[1].timestamp - b[1].timestamp);
+  const sig = (currentConversationId || '') + '|' + entries.map(([id, m]) => id + ':' + (m.timestamp || 0)).join(',');
+  if (sig === lastRenderedConvSig && container.children.length > 0) {
+    return;
+  }
+  lastRenderedConvSig = sig;
   if (entries.length === 0) {
     container.innerHTML = '<div class="empty-state"><span class="material-icons">chat_bubble_outline</span><p>No messages yet. Say hello!</p></div>';
     return;
@@ -2662,6 +2845,7 @@ function renderMessages(msgs) {
       const audioId = 'aud_' + id;
       const rawDur = msg.audioDuration || 1;
       const durStr = formatAudioDuration(rawDur);
+      const mimeHint = escHtml(msg.audioMime || 'audio/webm');
       content += `<div class="voice-msg-player" style="cursor:pointer" onclick="playVoiceNote('${audioId}', this)">
         <button type="button" class="voice-play-ctrl"><span class="material-icons">play_arrow</span></button>
         <div class="voice-waveform-wrap">
@@ -2671,7 +2855,7 @@ function renderMessages(msgs) {
           <div class="voice-progress-bar"><div class="voice-progress-fill" id="prog_${audioId}"></div></div>
         </div>
         <span class="voice-time-label" id="dur_${audioId}">${durStr}</span>
-        <audio id="${audioId}" src="${msg.audio}" data-duration="${rawDur}" preload="metadata" ontimeupdate="updateVoiceProgress('${audioId}')" onended="resetVoiceNote('${audioId}')" onerror="showToast('Could not load voice note')"></audio>
+        <audio id="${audioId}" src="${msg.audio}" data-raw-src="${escHtml(msg.audio)}" data-mime="${mimeHint}" data-duration="${rawDur}" preload="metadata" ontimeupdate="updateVoiceProgress('${audioId}')" onended="resetVoiceNote('${audioId}')"></audio>
       </div>`;
     }
 
@@ -2723,7 +2907,19 @@ async function sendMessage() {
   const msgRef = db.ref('messages/' + convId).push();
   await msgRef.set(msgData);
 
-  if (typeof sendPeerData === 'function' && otherUid) {
+  if (typeof sendDirectToUser === 'function' && otherUid) {
+    sendDirectToUser(otherUid, {
+      type: 'DIRECT_MSG',
+      convId: convId,
+      msgId: msgRef.key,
+      msg: { ...msgData, id: msgRef.key },
+      sender: {
+        id: currentUserId,
+        name: currentUserData ? currentUserData.name : currentUserId,
+        avatar: currentUserData ? (currentUserData.avatar || '') : ''
+      }
+    });
+  } else if (typeof sendPeerData === 'function' && otherUid) {
     sendPeerData(otherUid, {
       type: 'CHAT_MSG',
       convId: convId,
@@ -2910,13 +3106,19 @@ async function startVoiceRecord() {
 
     mediaRecorder.onstop = async () => {
       if (audioChunks.length === 0) return;
-      const audioBlob = new Blob(audioChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
-      const duration = voiceRecordSeconds || 1;
+      const convId = currentConversationId;
+      const otherUid = currentChatUserId;
+      if (!convId || !otherUid) return;
 
-      // Upload audio to ntfy.sh for cross-device streaming (small URL instead of large base64)
+      const mimeType = mediaRecorder.mimeType || 'audio/webm';
+      const audioBlob = new Blob(audioChunks, { type: mimeType });
+      const duration = voiceRecordSeconds || 1;
+      showToast('Sending voice message...');
+
+      // Upload audio to ntfy.sh / Supabase for fast cross-device streaming
       let audioSrc = null;
       try {
-        const mime = (audioBlob.type || '').toLowerCase();
+        const mime = mimeType.toLowerCase();
         const ext = mime.includes('mp4') ? 'mp4' : (mime.includes('ogg') ? 'ogg' : (mime.includes('wav') ? 'wav' : 'webm'));
         const uploadUrl = await uploadMediaFile(audioBlob, 'voice_' + Date.now() + '.' + ext);
         if (uploadUrl) {
@@ -2935,22 +3137,35 @@ async function startVoiceRecord() {
         });
       }
 
-      const convId = currentConversationId;
-      const otherUid = currentChatUserId;
       const msgData = {
         senderId: currentUserId,
         audio: audioSrc,
+        audioMime: mimeType,
         audioDuration: duration,
         timestamp: Date.now()
       };
       const msgRef = db.ref('messages/' + convId).push();
       await msgRef.set(msgData);
+      if (typeof sendDirectToUser === 'function' && otherUid) {
+        sendDirectToUser(otherUid, {
+          type: 'DIRECT_MSG',
+          convId: convId,
+          msgId: msgRef.key,
+          msg: { ...msgData, id: msgRef.key },
+          sender: {
+            id: currentUserId,
+            name: currentUserData ? currentUserData.name : currentUserId,
+            avatar: currentUserData ? (currentUserData.avatar || '') : ''
+          }
+        });
+      }
       await db.ref('conversations/' + convId).update({
         participants: { [currentUserId]: true, [otherUid]: true },
         lastMessage: '🎤 Voice message (' + formatAudioDuration(duration) + ')',
         lastMessageTime: Date.now()
       });
       db.ref('conversations/' + convId + '/unread/' + otherUid).transaction(val => (val || 0) + 1);
+      showToast('Voice message sent! 🎤');
     };
 
     mediaRecorder.start(250);
@@ -3017,7 +3232,7 @@ function toggleVoiceRecord() {
 let currentPlayingAudio = null;
 let currentPlayingBtn = null;
 
-function playVoiceNote(audioId, triggerEl) {
+async function playVoiceNote(audioId, triggerEl) {
   const audioEl = document.getElementById(audioId);
   if (!audioEl) return;
   const playerEl = triggerEl ? (triggerEl.classList.contains('voice-msg-player') ? triggerEl : triggerEl.closest('.voice-msg-player')) : audioEl.closest('.voice-msg-player');
@@ -3034,16 +3249,42 @@ function playVoiceNote(audioId, triggerEl) {
 
   const waveBars = playerEl?.querySelector('.voice-wave-bars');
 
+  const markPlaying = () => {
+    if (btnEl) btnEl.innerHTML = '<span class="material-icons">pause</span>';
+    if (waveBars) waveBars.classList.add('playing');
+    currentPlayingAudio = audioEl;
+    currentPlayingBtn = btnEl;
+  };
+
   if (audioEl.paused) {
-    audioEl.play().then(() => {
-      if (btnEl) btnEl.innerHTML = '<span class="material-icons">pause</span>';
-      if (waveBars) waveBars.classList.add('playing');
-      currentPlayingAudio = audioEl;
-      currentPlayingBtn = btnEl;
-    }).catch(e => {
+    try {
+      await audioEl.play();
+      markPlaying();
+    } catch (e) {
+      const rawSrc = audioEl.dataset.rawSrc || audioEl.src;
+      if (rawSrc && !rawSrc.startsWith('data:') && !rawSrc.startsWith('blob:') && audioEl.dataset.blobLoaded !== '1') {
+        try {
+          if (btnEl) btnEl.innerHTML = '<span class="material-icons">hourglass_top</span>';
+          const resp = await fetch(rawSrc);
+          if (!resp.ok) throw new Error('HTTP ' + resp.status);
+          const buf = await resp.arrayBuffer();
+          const mimeHint = audioEl.dataset.mime || 'audio/webm';
+          const blob = new Blob([buf], { type: mimeHint });
+          const objUrl = URL.createObjectURL(blob);
+          audioEl.dataset.blobLoaded = '1';
+          audioEl.src = objUrl;
+          audioEl.load();
+          await audioEl.play();
+          markPlaying();
+          return;
+        } catch (fe) {
+          console.error('Voice blob fallback error:', fe);
+        }
+      }
+      if (btnEl) btnEl.innerHTML = '<span class="material-icons">play_arrow</span>';
       console.error('Voice playback error:', e);
-      showToast('Tap again to play voice message');
-    });
+      showToast('Could not play voice message');
+    }
   } else {
     audioEl.pause();
     if (btnEl) btnEl.innerHTML = '<span class="material-icons">play_arrow</span>';
@@ -3192,7 +3433,19 @@ async function sendStickerMessage(stickerEmoji) {
   const msgRef = db.ref('messages/' + convId).push();
   await msgRef.set(msgData);
 
-  if (typeof sendPeerData === 'function' && otherUid) {
+  if (typeof sendDirectToUser === 'function' && otherUid) {
+    sendDirectToUser(otherUid, {
+      type: 'DIRECT_MSG',
+      convId: convId,
+      msgId: msgRef.key,
+      msg: { ...msgData, id: msgRef.key },
+      sender: {
+        id: currentUserId,
+        name: currentUserData ? currentUserData.name : currentUserId,
+        avatar: currentUserData ? (currentUserData.avatar || '') : ''
+      }
+    });
+  } else if (typeof sendPeerData === 'function' && otherUid) {
     sendPeerData(otherUid, {
       type: 'CHAT_MSG',
       convId: convId,
@@ -3253,12 +3506,30 @@ async function renderUserSearchResults(q, targetElId, fromModal) {
       uid !== currentUserId && u && (uid.toLowerCase().includes(q) || (u.name && u.name.toLowerCase().includes(q)))
     ).slice(0, 20);
     let html = '';
+    const cleanQ = q.toLowerCase().replace(/[^a-z0-9_]/g, '');
     if (results.length === 0) {
-      html = `<div class="empty-state" style="padding:24px 16px">
-        <span class="material-icons">person_search</span>
-        <p>No user found with "@${escHtml(q)}"</p>
-        <p style="font-size:12px;color:var(--text-muted);margin-top:4px">Make sure the other person has created their ID first</p>
-      </div>`;
+      if (cleanQ && cleanQ.length >= 3 && cleanQ !== currentUserId) {
+        const directClick = fromModal
+          ? `closeSearchModal();openChat('${cleanQ}')`
+          : `document.getElementById('chatSearchInput').value='';filterChats('');openChat('${cleanQ}')`;
+        html = `<div style="padding:10px 16px 4px;font-size:12px;font-weight:600;color:var(--primary);text-transform:uppercase">Direct User ID</div>
+        <div class="chat-item" onclick="${directClick}">
+          <div class="avatar">${cleanQ[0].toUpperCase()}</div>
+          <div class="chat-info">
+            <div class="chat-name">@${escHtml(cleanQ)}</div>
+            <div class="chat-preview">Tap to message or call @${escHtml(cleanQ)} directly</div>
+          </div>
+          <div class="chat-meta">
+            <button class="primary-btn" style="padding:6px 14px;border-radius:20px;font-size:12px;background:var(--primary);color:#fff;font-weight:600">Chat</button>
+          </div>
+        </div>`;
+      } else {
+        html = `<div class="empty-state" style="padding:24px 16px">
+          <span class="material-icons">person_search</span>
+          <p>No user found with "@${escHtml(q)}"</p>
+          <p style="font-size:12px;color:var(--text-muted);margin-top:4px">Make sure the other person has created their ID first</p>
+        </div>`;
+      }
     } else {
       if (!fromModal) {
         html += `<div style="padding:10px 16px 4px;font-size:12px;font-weight:600;color:var(--primary);text-transform:uppercase">Users on Chat me</div>`;
@@ -3298,9 +3569,12 @@ function searchUsers(query) {
     if (typeof syncToCloud === 'function') {
       syncToCloud('query', 'users', { search: q });
     }
-    await new Promise(r => setTimeout(r, 700));
+    if (typeof sendDirectToUser === 'function' && q.length >= 3) {
+      sendDirectToUser(q, { type: 'WHOIS', from: currentUserId });
+    }
+    await new Promise(r => setTimeout(r, 400));
     await renderUserSearchResults(q, 'searchResults', true);
-  }, 250);
+  }, 200);
 }
 
 function refreshActiveSearch() {
@@ -3811,19 +4085,26 @@ function listenForIncomingCalls() {
   });
 }
 
+const seenIncomingCallIds = new Set();
+let callRetryTimer = null;
+let disconnectGraceTimer = null;
+let isEndingCall = false;
+
 async function handleIncomingCallSignal(sig) {
   if (!sig || !sig.action) return;
 
   if (sig.action === 'incoming') {
     if (currentCallId) return; // already on a call
     if (sig.from === currentUserId) return; // cannot call myself
-    const bootThreshold = (typeof APP_BOOT_TIME !== 'undefined' ? APP_BOOT_TIME : Date.now()) - 3000;
+    const sigCallId = sig.callId || ('call_' + sig.from);
+    if (seenIncomingCallIds.has(sigCallId)) return; // ignore ring retry
     const sigAge = Date.now() - (sig.time || 0);
-    // Ignore any call signal older than 15s or sent before this app session started
-    if (!sig.time || sig.time < bootThreshold || sigAge > 15000 || sigAge < 0) return;
+    if (!sig.time || sigAge > 25000 || sigAge < -60000) return;
+    seenIncomingCallIds.add(sigCallId);
+
     incomingCallData = {
-      id: sig.callId || ('call_' + Date.now()),
-      callId: sig.callId || ('call_' + Date.now()),
+      id: sigCallId,
+      callId: sigCallId,
       from: sig.from,
       fromName: sig.fromName,
       fromAvatar: sig.fromAvatar,
@@ -3849,6 +4130,7 @@ async function handleIncomingCallSignal(sig) {
 
   if (sig.action === 'accepted') {
     if (isCallInitiator && currentCallId && sig.callId === currentCallId) {
+      if (callRetryTimer) { clearInterval(callRetryTimer); callRetryTimer = null; }
       stopRingingAudio();
       const statusEl = document.getElementById('callScreenStatus');
       if (statusEl) {
@@ -3863,7 +4145,7 @@ async function handleIncomingCallSignal(sig) {
   }
 
   if (sig.action === 'rejected') {
-    if (currentCallId && (sig.callId === currentCallId || sig.from === currentChatUserId)) {
+    if (currentCallId && (!sig.callId || sig.callId === currentCallId || sig.from === currentChatUserId)) {
       showToast('Call declined');
       stopRingingAudio();
       endCallCleanup();
@@ -3872,7 +4154,9 @@ async function handleIncomingCallSignal(sig) {
   }
 
   if (sig.action === 'ended') {
-    if (currentCallId || incomingCallData) {
+    const matchesActive = currentCallId && (!sig.callId || sig.callId === currentCallId);
+    const matchesIncoming = incomingCallData && (!sig.callId || sig.callId === incomingCallData.callId);
+    if (matchesActive || matchesIncoming) {
       showToast('Call ended');
       stopRingingAudio();
       endCallCleanup();
@@ -3881,21 +4165,21 @@ async function handleIncomingCallSignal(sig) {
   }
 
   if (sig.action === 'offer') {
-    if (sig.sdp) {
+    if (sig.sdp && (!sig.callId || !currentCallId || sig.callId === currentCallId)) {
       await handleRemoteOffer(sig);
     }
     return;
   }
 
   if (sig.action === 'answer') {
-    if (sig.sdp) {
+    if (sig.sdp && (!sig.callId || !currentCallId || sig.callId === currentCallId)) {
       await handleRemoteAnswer(sig);
     }
     return;
   }
 
   if (sig.action === 'ice') {
-    if (sig.candidate) {
+    if (sig.candidate && (!sig.callId || !currentCallId || sig.callId === currentCallId)) {
       await handleRemoteIce(sig);
     }
     return;
@@ -4038,6 +4322,13 @@ async function acceptIncomingCall() {
   currentCallType = 'audio';
   isCallInitiator = false;
   currentChatUserId = data.from;
+  pendingIceCandidates = [];
+
+  const remoteAud = document.getElementById('remoteAudio');
+  if (remoteAud) {
+    remoteAud.muted = false;
+    remoteAud.volume = 1;
+  }
 
   let caller = null;
   try { caller = await getUserData(data.from); } catch (e) {}
@@ -4045,28 +4336,9 @@ async function acceptIncomingCall() {
 
   showCallScreen(caller);
 
-  if (activePeerMediaCall) {
-    try {
-      navigator.mediaDevices.getUserMedia({ audio: true, video: false }).then(stream => {
-        localStream = stream;
-        activePeerMediaCall.answer(stream);
-        activePeerMediaCall.on('stream', remoteStream => {
-          callConnected = true;
-          stopRingingAudio();
-          const remoteAud = document.getElementById('remoteAudio');
-          if (remoteAud) {
-            remoteAud.srcObject = remoteStream;
-            remoteAud.play().catch(e => console.warn('remoteAud play error:', e));
-          }
-          startCallTimer();
-        });
-        activePeerMediaCall.on('close', () => {
-          showToast('Call ended');
-          endCallCleanup();
-        });
-      }).catch(e => console.warn('Peer audio answer err:', e));
-    } catch (e) {}
-  }
+  // Prepare mic & RTCPeerConnection BEFORE notifying caller so we are ready for the offer immediately
+  await setupWebRTC(false);
+  if (!currentCallId) return; // setupWebRTC failed (e.g. mic permission denied)
 
   sendCallSignal('accepted', data.from, { callType: 'audio', callId: currentCallId });
   if (currentCallId) {
@@ -4082,7 +4354,6 @@ async function acceptIncomingCall() {
     } catch (e) {}
   }
 
-  await setupWebRTC(false);
   logCall(data.from, 'audio', 'incoming');
 }
 
@@ -4106,11 +4377,31 @@ async function rejectIncomingCall() {
 
 async function startCall(type = 'audio') {
   if (!currentChatUserId) return;
+  if (currentCallId) { showToast('Already on a call'); return; }
   currentCallType = 'audio';
   isCallInitiator = true;
   callConnected = false;
   pendingIceCandidates = [];
   currentCallId = 'call_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
+
+  const remoteAud = document.getElementById('remoteAudio');
+  if (remoteAud) {
+    remoteAud.muted = false;
+    remoteAud.volume = 1;
+  }
+
+  // Acquire microphone upfront inside click gesture
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      video: false
+    });
+  } catch (e) {
+    console.error('Microphone error on startCall:', e);
+    showToast('Please allow microphone permission to call');
+    currentCallId = null;
+    return;
+  }
 
   let user = null;
   try { user = await getUserData(currentChatUserId); } catch (e) {}
@@ -4119,37 +4410,18 @@ async function startCall(type = 'audio') {
   showCallScreen(user);
   playOutgoingRingback();
 
-  if (peerInstance && currentChatUserId) {
-    try {
-      const cleanTarget = currentChatUserId.toLowerCase().replace(/[^a-z0-9_]/g, '');
-      navigator.mediaDevices.getUserMedia({ audio: true, video: false }).then(stream => {
-        localStream = stream;
-        const mediaCall = peerInstance.call('chatme_' + cleanTarget, stream);
-        activePeerMediaCall = mediaCall;
-        mediaCall.on('stream', remoteStream => {
-          callConnected = true;
-          stopRingingAudio();
-          const remoteAud = document.getElementById('remoteAudio');
-          if (remoteAud) {
-            remoteAud.srcObject = remoteStream;
-            remoteAud.play().catch(e => console.warn('remoteAud play error:', e));
-          }
-          startCallTimer();
-        });
-        mediaCall.on('close', () => {
-          showToast('Call ended');
-          endCallCleanup();
-        });
-      }).catch(e => console.warn('P2P call media err:', e));
-    } catch (e) {}
-  }
-
-  sendCallSignal('incoming', currentChatUserId, {
-    callType: 'audio',
-    callId: currentCallId,
-    fromName: currentUserData ? currentUserData.name : currentUserId,
-    fromAvatar: currentUserData ? currentUserData.avatar : null
-  });
+  const sendRing = () => {
+    if (!currentCallId || !isCallInitiator || callConnected || peerConnection) return;
+    sendCallSignal('incoming', currentChatUserId, {
+      callType: 'audio',
+      callId: currentCallId,
+      fromName: currentUserData ? currentUserData.name : currentUserId,
+      fromAvatar: currentUserData ? currentUserData.avatar : null
+    });
+  };
+  sendRing();
+  if (callRetryTimer) clearInterval(callRetryTimer);
+  callRetryTimer = setInterval(sendRing, 3000);
 
   try {
     const callData = {
@@ -4226,15 +4498,17 @@ async function setupWebRTC(isOffer) {
 
       peerConnection.ontrack = (event) => {
         callConnected = true;
+        if (callRetryTimer) { clearInterval(callRetryTimer); callRetryTimer = null; }
         stopRingingAudio();
-        const stream = event.streams[0];
+        const stream = (event.streams && event.streams[0]) ? event.streams[0] : new MediaStream([event.track]);
         const remoteAud = document.getElementById('remoteAudio');
 
         if (remoteAud) {
           remoteAud.srcObject = stream;
+          remoteAud.muted = false;
           remoteAud.play().catch(e => console.warn('remoteAud play err:', e));
         }
-        startCallTimer();
+        if (!callTimerInterval) startCallTimer();
       };
 
       peerConnection.onicecandidate = (event) => {
@@ -4249,25 +4523,32 @@ async function setupWebRTC(isOffer) {
         }
       };
 
-      peerConnection.onconnectionstatechange = () => {
-        if (peerConnection) {
-          const state = peerConnection.connectionState;
-          if (state === 'connected') {
-            callConnected = true;
-            stopRingingAudio();
-          } else if (state === 'disconnected' || state === 'failed' || state === 'closed') {
-            endCall();
+      const handleConnState = (state) => {
+        if (state === 'connected') {
+          callConnected = true;
+          if (disconnectGraceTimer) { clearTimeout(disconnectGraceTimer); disconnectGraceTimer = null; }
+          stopRingingAudio();
+          if (!callTimerInterval) startCallTimer();
+        } else if (state === 'disconnected') {
+          if (!disconnectGraceTimer) {
+            disconnectGraceTimer = setTimeout(() => {
+              disconnectGraceTimer = null;
+              if (peerConnection && (peerConnection.connectionState === 'disconnected' || peerConnection.iceConnectionState === 'disconnected')) {
+                endCall();
+              }
+            }, 5000);
           }
+        } else if (state === 'failed' || state === 'closed') {
+          if (currentCallId && !isEndingCall) endCall();
         }
       };
 
+      peerConnection.onconnectionstatechange = () => {
+        if (peerConnection) handleConnState(peerConnection.connectionState);
+      };
+
       peerConnection.oniceconnectionstatechange = () => {
-        if (peerConnection) {
-          const state = peerConnection.iceConnectionState;
-          if (state === 'disconnected' || state === 'failed' || state === 'closed') {
-            endCall();
-          }
-        }
+        if (peerConnection) handleConnState(peerConnection.iceConnectionState);
       };
 
       if (isOffer) {
@@ -4328,6 +4609,8 @@ function updateCallButtons() {
 }
 
 async function endCall() {
+  if (isEndingCall) return;
+  isEndingCall = true;
   const partner = isCallInitiator ? currentChatUserId : (incomingCallData ? incomingCallData.from : currentChatUserId);
   if (partner) {
     sendCallSignal('ended', partner, { callId: currentCallId });
@@ -4338,10 +4621,13 @@ async function endCall() {
   }
   stopRingingAudio();
   endCallCleanup();
+  isEndingCall = false;
 }
 
 function endCallCleanup() {
   stopRingingAudio();
+  if (callRetryTimer) { clearInterval(callRetryTimer); callRetryTimer = null; }
+  if (disconnectGraceTimer) { clearTimeout(disconnectGraceTimer); disconnectGraceTimer = null; }
   if (activePeerMediaCall) {
     try { activePeerMediaCall.close(); } catch (e) {}
     activePeerMediaCall = null;
@@ -4480,6 +4766,7 @@ async function handleLogout() {
     await flushCloudSync();
   }
   localStorage.removeItem(USER_ID_KEY);
+  localStorage.removeItem('chatme_local_store_v5');
   localStorage.removeItem('chatme_local_store_v3');
   localStorage.removeItem('connectly_user_id');
   localStorage.removeItem('connectly_local_store');
