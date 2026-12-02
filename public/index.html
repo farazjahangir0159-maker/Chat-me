@@ -1266,10 +1266,16 @@ if (savedSbUrl && savedSbKey) {
   }).catch(() => {});
 }
 
-// Load PeerJS in background without blocking page startup or Start Messaging
+// Load PeerJS and MQTT over WSS in background without blocking page startup or Start Messaging
 loadExternalScript('https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js').then(() => {
   if (typeof currentUserId !== 'undefined' && currentUserId && typeof initPeerEngine === 'function') {
     initPeerEngine();
+  }
+}).catch(() => {});
+
+loadExternalScript('https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js').then(() => {
+  if (typeof initMqttEngine === 'function') {
+    initMqttEngine();
   }
 }).catch(() => {});
 
@@ -1455,6 +1461,11 @@ if (!isFirebaseActive || !db) {
   // Cloud Mesh Synchronization (Flood-Proof Rate-Controlled Realtime Sync)
   function syncToCloud(op, path, val) {
     try {
+      // Private chats, conversations, calls, and callLogs travel via sendDirectToUser (MQTT + PeerJS + Direct Inbox), not public global topic
+      if (path && (path.startsWith('messages/') || path.startsWith('conversations/') || path.startsWith('calls/') || path.startsWith('callLogs/'))) {
+        return Promise.resolve();
+      }
+
       const payload = {
         inst: CLIENT_INSTANCE_ID,
         op: op,
@@ -1462,6 +1473,13 @@ if (!isFirebaseActive || !db) {
         val: val,
         time: Date.now()
       };
+
+      // Broadcast over MQTT presence/mesh channel if connected (zero rate-limit)
+      if (typeof mqttClient !== 'undefined' && mqttClient && mqttClient.connected) {
+        try {
+          mqttClient.publish('chatme/v5/presence', JSON.stringify(payload), { qos: 0 });
+        } catch (mqe) {}
+      }
 
       // Broadcast over Supabase Realtime Channel if available
       if (supabaseRealtimeChannel) {
@@ -1544,6 +1562,74 @@ if (!isFirebaseActive || !db) {
     return Promise.resolve();
   }
 
+  let mqttClient = null;
+  let mqttSubscribedUid = null;
+  const MQTT_BROKERS = [
+    'wss://broker.emqx.io:8084/mqtt',
+    'wss://broker.hivemq.com:8884/mqtt'
+  ];
+  let mqttBrokerIdx = 0;
+
+  function initMqttEngine() {
+    if (typeof mqtt === 'undefined') return;
+    const myClean = currentUserId ? cleanUid(currentUserId) : '';
+    if (mqttClient && mqttClient.connected) {
+      if (myClean && mqttSubscribedUid !== myClean) {
+        mqttSubscribedUid = myClean;
+        mqttClient.subscribe('chatme/v5/inbox/' + myClean, { qos: 1 });
+        if (typeof announceCurrentUser === 'function') announceCurrentUser();
+      }
+      return;
+    }
+    if (mqttClient) return;
+
+    const brokerUrl = MQTT_BROKERS[mqttBrokerIdx % MQTT_BROKERS.length];
+    try {
+      mqttClient = mqtt.connect(brokerUrl, {
+        clientId: 'chatme_' + CLIENT_INSTANCE_ID + '_' + Math.random().toString(36).slice(2, 6),
+        clean: true,
+        connectTimeout: 5000,
+        reconnectPeriod: 3000,
+        keepalive: 30
+      });
+
+      mqttClient.on('connect', () => {
+        console.log('MQTT WSS realtime connected 🚀 (' + brokerUrl + ')');
+        mqttClient.subscribe('chatme/v5/presence', { qos: 0 });
+        const curClean = currentUserId ? cleanUid(currentUserId) : '';
+        if (curClean) {
+          mqttSubscribedUid = curClean;
+          mqttClient.subscribe('chatme/v5/inbox/' + curClean, { qos: 1 });
+          if (typeof announceCurrentUser === 'function') announceCurrentUser();
+        }
+        const st = document.getElementById('fbStatusSub');
+        if (st && !isFirebaseActive) {
+          st.textContent = 'Status: Realtime Live 🟢 (MQTT + P2P)';
+          st.style.color = '#22C55E';
+        }
+      });
+
+      mqttClient.on('message', (topic, message) => {
+        try {
+          const data = JSON.parse(message.toString());
+          if (!data || data.inst === CLIENT_INSTANCE_ID) return;
+          if (topic === 'chatme/v5/presence') {
+            handleMeshPayload(data);
+          } else {
+            handleDirectPayload(data);
+          }
+        } catch (e) {}
+      });
+
+      mqttClient.on('error', () => {
+        mqttBrokerIdx++;
+      });
+    } catch (e) {
+      console.warn('MQTT init note:', e);
+    }
+  }
+  window.initMqttEngine = initMqttEngine;
+
   function sendDirectToUser(targetUid, payload) {
     try {
       const target = cleanUid(targetUid);
@@ -1552,6 +1638,12 @@ if (!isFirebaseActive || !db) {
 
       if (typeof sendPeerData === 'function') {
         sendPeerData(target, fullPayload);
+      }
+
+      if (mqttClient && mqttClient.connected) {
+        try {
+          mqttClient.publish('chatme/v5/inbox/' + target, JSON.stringify(fullPayload), { qos: 1 });
+        } catch (mqe) {}
       }
 
       if (supabaseRealtimeChannel) {
@@ -1564,11 +1656,31 @@ if (!isFirebaseActive || !db) {
         } catch (sbe) {}
       }
 
+      if (fullPayload._skipNtfy) return Promise.resolve();
       return postToNtfyTopic('chatme_v5_inbox_' + target, fullPayload, fullPayload.type || 'ChatMeDirect');
     } catch (e) {}
     return Promise.resolve();
   }
   window.sendDirectToUser = sendDirectToUser;
+
+  let pendingNtfyIce = [];
+  let ntfyIceFlushTimer = null;
+
+  function flushNtfyIceBatch(to, callId) {
+    if (pendingNtfyIce.length === 0 || !to) return;
+    const batch = pendingNtfyIce.splice(0, pendingNtfyIce.length);
+    const payload = {
+      inst: CLIENT_INSTANCE_ID,
+      type: 'CALL_SIGNAL',
+      action: 'ice_batch',
+      callId: callId,
+      from: currentUserId,
+      to: to,
+      candidates: batch,
+      time: Date.now()
+    };
+    postToNtfyTopic('chatme_v5_inbox_' + cleanUid(to), payload, 'ChatMeIce');
+  }
 
   function sendCallSignal(action, to, extraData = {}) {
     try {
@@ -1584,6 +1696,19 @@ if (!isFirebaseActive || !db) {
         ...extraData,
         time: Date.now()
       };
+
+      if (action === 'ice' && extraData.candidate) {
+        // Trickle instantly via MQTT & PeerJS, batch HTTP ntfy so we never trigger rate limits
+        sendDirectToUser(to, { ...payload, _skipNtfy: true });
+        pendingNtfyIce.push(extraData.candidate);
+        if (!ntfyIceFlushTimer) {
+          ntfyIceFlushTimer = setTimeout(() => {
+            ntfyIceFlushTimer = null;
+            flushNtfyIceBatch(to, payload.callId);
+          }, 350);
+        }
+        return;
+      }
 
       sendDirectToUser(to, payload);
     } catch (e) {}
@@ -1611,15 +1736,23 @@ if (!isFirebaseActive || !db) {
 
       const dedupKey = convId + ':' + msgId;
       const alreadyExists = !!getNode(['messages', convId, msgId]);
-      if (seenDirectMsgIds.has(dedupKey) || alreadyExists) return;
-      seenDirectMsgIds.add(dedupKey);
-
       const senderUid = (data.sender && data.sender.id) || msg.senderId;
       if (data.sender && senderUid) {
         const existingUser = getNode(['users', senderUid]) || {};
         setNode(['users', senderUid], { ...existingUser, ...data.sender, online: true, lastSeen: Date.now() });
         delete usersCache[senderUid];
       }
+      if (seenDirectMsgIds.has(dedupKey) || alreadyExists) {
+        const existingConv = getNode(['conversations', convId]) || {};
+        const existingParts = existingConv.participants || {};
+        if (currentUserId && senderUid && (!existingParts[currentUserId] || !existingParts[senderUid])) {
+          setNode(['conversations', convId, 'participants'], { ...existingParts, [currentUserId]: true, [senderUid]: true });
+          saveStore();
+          notifyLocal('conversations/' + convId);
+        }
+        return;
+      }
+      seenDirectMsgIds.add(dedupKey);
 
       setNode(['messages', convId, msgId], { ...msg, id: msgId });
       const existingConv = getNode(['conversations', convId]) || {};
@@ -2262,11 +2395,10 @@ const ICE_SERVERS = {
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun2.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
-    { urls: 'stun:global.stun.twilio.com:3478' },
-    { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
-    { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
-    { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' }
-  ]
+    { urls: 'stun:stun.relay.metered.ca:80' },
+    { urls: 'stun:global.stun.twilio.com:3478' }
+  ],
+  iceCandidatePoolSize: 4
 };
 
 // ===== INIT =====
@@ -2313,6 +2445,7 @@ function showMainApp() {
     try { loadCallLog(); } catch (e) {}
     try { listenForIncomingCalls(); } catch (e) {}
     try { if (typeof initDirectInbox === 'function') initDirectInbox(); } catch (e) {}
+    try { if (typeof initMqttEngine === 'function') initMqttEngine(); } catch (e) {}
     try { if (typeof announceCurrentUser === 'function') announceCurrentUser(); } catch (e) {}
     try { if (typeof initPeerEngine === 'function') initPeerEngine(); } catch (e) {}
   }, 0);
@@ -2321,11 +2454,13 @@ function showMainApp() {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && currentUserId) {
     if (typeof initDirectInbox === 'function') initDirectInbox();
+    if (typeof initMqttEngine === 'function') initMqttEngine();
     if (typeof initPeerEngine === 'function' && (!peerInstance || peerInstance.disconnected)) initPeerEngine();
   }
 });
 window.addEventListener('online', () => {
   if (currentUserId && typeof initDirectInbox === 'function') initDirectInbox();
+  if (currentUserId && typeof initMqttEngine === 'function') initMqttEngine();
 });
 
 // ===== SETUP =====
@@ -3105,6 +3240,10 @@ async function startVoiceRecord() {
     };
 
     mediaRecorder.onstop = async () => {
+      if (currentVoiceStream) {
+        try { currentVoiceStream.getTracks().forEach(t => t.stop()); } catch (e) {}
+        currentVoiceStream = null;
+      }
       if (audioChunks.length === 0) return;
       const convId = currentConversationId;
       const otherUid = currentChatUserId;
@@ -3115,20 +3254,19 @@ async function startVoiceRecord() {
       const duration = voiceRecordSeconds || 1;
       showToast('Sending voice message...');
 
-      // Upload audio to ntfy.sh / Supabase for fast cross-device streaming
       let audioSrc = null;
-      try {
-        const mime = mimeType.toLowerCase();
-        const ext = mime.includes('mp4') ? 'mp4' : (mime.includes('ogg') ? 'ogg' : (mime.includes('wav') ? 'wav' : 'webm'));
-        const uploadUrl = await uploadMediaFile(audioBlob, 'voice_' + Date.now() + '.' + ext);
-        if (uploadUrl) {
-          audioSrc = uploadUrl;
+      // For clips <= 180KB (~30-45s), inline data URL delivers instantaneously over MQTT/PeerJS/ntfy & plays 100% natively
+      if (audioBlob.size > 180000) {
+        try {
+          const mime = mimeType.toLowerCase();
+          const ext = mime.includes('mp4') ? 'mp4' : (mime.includes('ogg') ? 'ogg' : (mime.includes('wav') ? 'wav' : 'webm'));
+          const uploadUrl = await uploadMediaFile(audioBlob, 'voice_' + Date.now() + '.' + ext);
+          if (uploadUrl) audioSrc = uploadUrl;
+        } catch (ue) {
+          console.warn('Voice upload failed, falling back to base64:', ue);
         }
-      } catch (ue) {
-        console.warn('Voice upload failed, falling back to base64:', ue);
       }
 
-      // Fallback to base64 if upload fails
       if (!audioSrc) {
         audioSrc = await new Promise((resolve) => {
           const reader = new FileReader();
@@ -3196,12 +3334,16 @@ function stopVoiceRecord(shouldSend = true) {
   isRecordingVoice = false;
 
   if (mediaRecorder && mediaRecorder.state !== 'inactive') {
-    if (!shouldSend) audioChunks = [];
-    mediaRecorder.stop();
+    if (!shouldSend) {
+      audioChunks = [];
+    } else if (typeof mediaRecorder.requestData === 'function') {
+      try { mediaRecorder.requestData(); } catch (e) {}
+    }
+    try { mediaRecorder.stop(); } catch (e) {}
   }
 
-  if (currentVoiceStream) {
-    currentVoiceStream.getTracks().forEach(t => t.stop());
+  if (!shouldSend && currentVoiceStream) {
+    try { currentVoiceStream.getTracks().forEach(t => t.stop()); } catch (e) {}
     currentVoiceStream = null;
   }
 
@@ -4184,6 +4326,15 @@ async function handleIncomingCallSignal(sig) {
     }
     return;
   }
+
+  if (sig.action === 'ice_batch') {
+    if (Array.isArray(sig.candidates) && (!sig.callId || !currentCallId || sig.callId === currentCallId)) {
+      for (const cand of sig.candidates) {
+        await handleRemoteIce({ candidate: cand, callId: sig.callId });
+      }
+    }
+    return;
+  }
 }
 
 let webrtcInitPromise = null;
@@ -4506,7 +4657,17 @@ async function setupWebRTC(isOffer) {
         if (remoteAud) {
           remoteAud.srcObject = stream;
           remoteAud.muted = false;
-          remoteAud.play().catch(e => console.warn('remoteAud play err:', e));
+          remoteAud.play().catch(e => {
+            console.warn('remoteAud play err:', e);
+            showToast('Tap screen to hear call audio');
+            const cs = document.getElementById('callScreen');
+            if (cs) {
+              cs.addEventListener('click', () => {
+                remoteAud.muted = false;
+                remoteAud.play().catch(() => {});
+              }, { once: true });
+            }
+          });
         }
         if (!callTimerInterval) startCallTimer();
       };
@@ -4628,6 +4789,8 @@ function endCallCleanup() {
   stopRingingAudio();
   if (callRetryTimer) { clearInterval(callRetryTimer); callRetryTimer = null; }
   if (disconnectGraceTimer) { clearTimeout(disconnectGraceTimer); disconnectGraceTimer = null; }
+  if (typeof ntfyIceFlushTimer !== 'undefined' && ntfyIceFlushTimer) { clearTimeout(ntfyIceFlushTimer); ntfyIceFlushTimer = null; }
+  if (typeof pendingNtfyIce !== 'undefined') pendingNtfyIce.length = 0;
   if (activePeerMediaCall) {
     try { activePeerMediaCall.close(); } catch (e) {}
     activePeerMediaCall = null;
