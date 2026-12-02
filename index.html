@@ -1623,6 +1623,11 @@ if (!isFirebaseActive || !db) {
 
       mqttClient.on('error', () => {
         mqttBrokerIdx++;
+        const prev = mqttClient;
+        mqttClient = null;
+        mqttSubscribedUid = null;
+        try { if (prev) prev.end(true); } catch (e) {}
+        setTimeout(initMqttEngine, 1500);
       });
     } catch (e) {
       console.warn('MQTT init note:', e);
@@ -1802,8 +1807,10 @@ if (!isFirebaseActive || !db) {
       const u = data.user;
       const existing = getNode(['users', u.id]) || {};
       setNode(['users', u.id], { ...existing, ...u });
+      setNode(['presence', u.id], { online: !!u.online, lastSeen: u.lastSeen || Date.now() });
       delete usersCache[u.id];
       saveStore();
+      notifyLocal('presence/' + u.id);
       if (typeof refreshActiveSearch === 'function') refreshActiveSearch();
       return;
     }
@@ -2797,10 +2804,15 @@ async function getPresence(uid) {
 
 // ===== OPEN CHAT =====
 async function openChat(userId) {
+  userId = typeof cleanUid === 'function' ? cleanUid(userId) : String(userId || '').toLowerCase().replace(/[^a-z0-9_]/g, '');
+  if (!userId) return;
   currentChatUserId = userId;
   const convId = getConversationId(currentUserId, userId);
   currentConversationId = convId;
   if (typeof getOrCreatePeerConnection === 'function') getOrCreatePeerConnection(userId);
+  if (typeof sendDirectToUser === 'function') {
+    sendDirectToUser(userId, { type: 'WHOIS', from: currentUserId });
+  }
   const user = await getUserData(userId);
   const letter = (user.name || userId)[0].toUpperCase();
   const avatarEl = document.getElementById('chatAvatar');
@@ -3223,15 +3235,19 @@ let currentVoiceStream = null;
 
 async function startVoiceRecord() {
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    });
     currentVoiceStream = stream;
     audioChunks = [];
 
-    let options = { mimeType: 'audio/webm' };
-    if (!MediaRecorder.isTypeSupported('audio/webm')) {
-      if (MediaRecorder.isTypeSupported('audio/mp4')) options = { mimeType: 'audio/mp4' };
+    let options = {};
+    if (typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function') {
+      if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) options = { mimeType: 'audio/webm;codecs=opus' };
+      else if (MediaRecorder.isTypeSupported('audio/webm')) options = { mimeType: 'audio/webm' };
+      else if (MediaRecorder.isTypeSupported('audio/mp4')) options = { mimeType: 'audio/mp4' };
+      else if (MediaRecorder.isTypeSupported('audio/ogg;codecs=opus')) options = { mimeType: 'audio/ogg;codecs=opus' };
       else if (MediaRecorder.isTypeSupported('audio/ogg')) options = { mimeType: 'audio/ogg' };
-      else options = {};
     }
 
     mediaRecorder = new MediaRecorder(stream, options);
@@ -4462,6 +4478,8 @@ function playOutgoingRingback() {
   } catch (e) {}
 }
 
+let activeCallPartnerId = null;
+
 async function acceptIncomingCall() {
   stopRingingAudio();
   document.getElementById('incomingCall').classList.remove('show');
@@ -4472,6 +4490,7 @@ async function acceptIncomingCall() {
   currentCallId = data.callId || data.id || ('call_' + Date.now());
   currentCallType = 'audio';
   isCallInitiator = false;
+  activeCallPartnerId = data.from;
   currentChatUserId = data.from;
   pendingIceCandidates = [];
 
@@ -4529,6 +4548,8 @@ async function rejectIncomingCall() {
 async function startCall(type = 'audio') {
   if (!currentChatUserId) return;
   if (currentCallId) { showToast('Already on a call'); return; }
+  const targetUid = currentChatUserId;
+  activeCallPartnerId = targetUid;
   currentCallType = 'audio';
   isCallInitiator = true;
   callConnected = false;
@@ -4551,19 +4572,20 @@ async function startCall(type = 'audio') {
     console.error('Microphone error on startCall:', e);
     showToast('Please allow microphone permission to call');
     currentCallId = null;
+    activeCallPartnerId = null;
     return;
   }
 
   let user = null;
-  try { user = await getUserData(currentChatUserId); } catch (e) {}
-  if (!user) user = { id: currentChatUserId, name: currentChatUserId };
+  try { user = await getUserData(targetUid); } catch (e) {}
+  if (!user) user = { id: targetUid, name: targetUid };
 
   showCallScreen(user);
   playOutgoingRingback();
 
   const sendRing = () => {
     if (!currentCallId || !isCallInitiator || callConnected || peerConnection) return;
-    sendCallSignal('incoming', currentChatUserId, {
+    sendCallSignal('incoming', targetUid, {
       callType: 'audio',
       callId: currentCallId,
       fromName: currentUserData ? currentUserData.name : currentUserId,
@@ -4577,7 +4599,7 @@ async function startCall(type = 'audio') {
   try {
     const callData = {
       from: currentUserId,
-      to: currentChatUserId,
+      to: targetUid,
       type: 'audio',
       status: 'ringing',
       timestamp: Date.now()
@@ -4593,14 +4615,14 @@ async function startCall(type = 'audio') {
     });
   } catch (e) {}
 
-  logCall(currentChatUserId, 'audio', 'outgoing');
+  logCall(targetUid, 'audio', 'outgoing');
 
   if (callTimeoutTimer) clearTimeout(callTimeoutTimer);
   callTimeoutTimer = setTimeout(() => {
     if (currentCallId && isCallInitiator && !callConnected) {
       stopRingingAudio();
       showToast('No answer');
-      sendCallSignal('ended', currentChatUserId, { callId: currentCallId });
+      sendCallSignal('ended', targetUid, { callId: currentCallId });
       if (currentCallId) {
         try { db.ref('calls/' + currentCallId).update({ status: 'missed' }); } catch (e) {}
       }
@@ -4674,7 +4696,7 @@ async function setupWebRTC(isOffer) {
 
       peerConnection.onicecandidate = (event) => {
         if (event.candidate) {
-          const partner = isCallInitiator ? currentChatUserId : (incomingCallData ? incomingCallData.from : currentChatUserId);
+          const partner = activeCallPartnerId || (isCallInitiator ? currentChatUserId : (incomingCallData ? incomingCallData.from : currentChatUserId));
           if (partner) {
             sendCallSignal('ice', partner, { candidate: event.candidate, callId: currentCallId });
           }
@@ -4715,7 +4737,7 @@ async function setupWebRTC(isOffer) {
       if (isOffer) {
         const offer = await peerConnection.createOffer();
         await peerConnection.setLocalDescription(offer);
-        const partner = currentChatUserId;
+        const partner = activeCallPartnerId || currentChatUserId;
         sendCallSignal('offer', partner, { sdp: offer, callId: currentCallId });
         if (currentCallId) {
           try { db.ref('calls/' + currentCallId + '/offer').set(JSON.stringify(offer)); } catch (e) {}
@@ -4772,7 +4794,7 @@ function updateCallButtons() {
 async function endCall() {
   if (isEndingCall) return;
   isEndingCall = true;
-  const partner = isCallInitiator ? currentChatUserId : (incomingCallData ? incomingCallData.from : currentChatUserId);
+  const partner = activeCallPartnerId || (isCallInitiator ? currentChatUserId : (incomingCallData ? incomingCallData.from : currentChatUserId));
   if (partner) {
     sendCallSignal('ended', partner, { callId: currentCallId });
   }
@@ -4835,6 +4857,7 @@ function endCallCleanup() {
 
   currentCallId = null;
   incomingCallData = null;
+  activeCallPartnerId = null;
 }
 
 // ===== CALL LOG =====
